@@ -1,0 +1,16 @@
+#!/bin/bash
+
+[[ -f /etc/user-limit.conf ]] && source /etc/user-limit.conf
+
+ps -eo uid,pid,comm --no-headers | awk '$1 >= 1000 && $1 < 60000 && $3 ~ /php-fpm|lsphp/ {print $1, $2}' | while read -r P_UID P_PID; do
+    SLICE_DIR="user-${P_UID}.slice"
+    if [[ "$CGROUP_VER" == "v2" ]]; then
+        TARGET="/sys/fs/cgroup/user.slice/${SLICE_DIR}/cgroup.procs"
+        [[ -f "$TARGET" ]] && echo "$P_PID" > "$TARGET" 2>/dev/null || true
+    else
+        for CTRL in cpu memory pids blkio; do
+            TARGET="/sys/fs/cgroup/${CTRL}/user.slice/${SLICE_DIR}/cgroup.procs"
+            [[ -f "$TARGET" ]] && echo "$P_PID" > "$TARGET" 2>/dev/null || true
+        done
+    fi
+done

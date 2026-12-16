@@ -1,0 +1,39 @@
+#!/bin/bash
+set -e
+
+[[ -f /etc/user-limit.conf ]] && source /etc/user-limit.conf
+
+if [[ "$1" == "-h" || "$1" == "--help" || -z "$1" ]]; then
+    echo "Usage: user-limit <username> [CPUQuota] [MemoryLimit] [TasksMax] [IOBandwidth]"
+    echo "Example: user-limit coosacloud 150% 1G 50 25M"
+    exit 0
+fi
+
+TARGET_USER="$1"
+CPU_QUOTA="${2:-100%}"
+MEM_LIMIT="${3:-1G}"
+TASKS_MAX="${4:-50}"
+IO_LIMIT="${5:-25M}"
+
+id "$TARGET_USER" &>/dev/null || { echo "Error: User '$TARGET_USER' does not exist."; exit 1; }
+
+TARGET_UID=$(id -u "$TARGET_USER")
+SLICE="user-${TARGET_UID}.slice"
+BASE_DEV=$(findmnt -no SOURCE / | sed -E 's/p?[0-9]+$//')
+
+[[ "$CGROUP_VER" == "v2" ]] && MEM_PROP="MemoryMax" || MEM_PROP="MemoryLimit"
+
+echo "Applying limits to $TARGET_USER (UID: $TARGET_UID | Slice: $SLICE | Cgroups: ${CGROUP_VER:-v1})"
+
+systemctl set-property "$SLICE" \
+    CPUQuota="$CPU_QUOTA" \
+    "${MEM_PROP}=${MEM_LIMIT}" \
+    TasksMax="$TASKS_MAX"
+
+if [[ -b "$BASE_DEV" ]]; then
+    systemctl set-property "$SLICE" \
+        IOReadBandwidthMax="${BASE_DEV} ${IO_LIMIT}" \
+        IOWriteBandwidthMax="${BASE_DEV} ${IO_LIMIT}" 2>/dev/null || true
+fi
+
+echo "Done! $TARGET_USER capped at CPU: $CPU_QUOTA, RAM: $MEM_LIMIT, Procs: $TASKS_MAX, IO: ${IO_LIMIT}/s on ${BASE_DEV}"

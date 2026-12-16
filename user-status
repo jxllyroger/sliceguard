@@ -1,0 +1,139 @@
+#!/bin/bash
+
+[[ -f /etc/user-limit.conf ]] && source /etc/user-limit.conf
+
+if [[ "$1" == "-h" || "$1" == "--help" ]]; then
+    echo "Usage: user-status [--live | --user <username>]"
+    echo "Options:"
+    echo "  -u, --user <user>   Show detailed resource, fault, I/O, and process breakdown for a user"
+    echo "  -l, --live          Live auto-refreshing (2s) view (Ctrl+C to exit)"
+    echo "  -h, --help          Show this help message"
+    exit 0
+fi
+
+if [[ "$1" == "--live" || "$1" == "-l" ]]; then
+    shift
+    exec watch -n 2 "$0" "$@"
+fi
+
+[[ "$CGROUP_VER" == "v2" ]] && MEM_PROP="MemoryMax" || MEM_PROP="MemoryLimit"
+
+if [[ "$1" == "-u" || "$1" == "--user" ]]; then
+    TARGET_USER="$2"
+    [[ -z "$TARGET_USER" ]] && echo "Error: Specify a username (e.g., user-status --user alice)" && exit 1
+    id "$TARGET_USER" &>/dev/null || { echo "Error: User '$TARGET_USER' not found."; exit 1; }
+
+    TARGET_UID=$(id -u "$TARGET_USER")
+    SLICE="user-${TARGET_UID}.slice"
+
+    if [[ "$CGROUP_VER" == "v2" ]]; then
+        SLICE_DIR="/sys/fs/cgroup/user.slice/${SLICE}"
+        MEM_CUR=$(cat "${SLICE_DIR}/memory.current" 2>/dev/null || echo 0)
+        MEM_PEAK=$(cat "${SLICE_DIR}/memory.peak" 2>/dev/null || echo 0)
+        OOM_KILLS=$(awk '/^oom_kill / {print $2}' "${SLICE_DIR}/memory.events" 2>/dev/null || echo 0)
+        TASKS_CUR=$(cat "${SLICE_DIR}/pids.current" 2>/dev/null || echo 0)
+        NR_THROTTLED=$(awk '/^nr_throttled / {print $2}' "${SLICE_DIR}/cpu.stat" 2>/dev/null || echo 0)
+        THROTTLED_USEC=$(awk '/^throttled_usec / {print $2}' "${SLICE_DIR}/cpu.stat" 2>/dev/null || echo 0)
+        THROTTLED_SEC=$(awk -v us="$THROTTLED_USEC" 'BEGIN { printf "%.2fs", us / 1000000 }')
+        IO_READ=$(awk '{for(i=1;i<=NF;i++) if($i~/^rbytes=/) {split($i,a,"="); sum+=a[2]}} END {printf "%.1f MB", sum/1024/1024}' "${SLICE_DIR}/io.stat" 2>/dev/null || echo "0.0 MB")
+        IO_WRITE=$(awk '{for(i=1;i<=NF;i++) if($i~/^wbytes=/) {split($i,a,"="); sum+=a[2]}} END {printf "%.1f MB", sum/1024/1024}' "${SLICE_DIR}/io.stat" 2>/dev/null || echo "0.0 MB")
+        PROCS_FILE="${SLICE_DIR}/cgroup.procs"
+    else
+        MEM_DIR="/sys/fs/cgroup/memory/user.slice/${SLICE}"
+        CPU_DIR="/sys/fs/cgroup/cpu/user.slice/${SLICE}"
+        PIDS_DIR="/sys/fs/cgroup/pids/user.slice/${SLICE}"
+        BLK_DIR="/sys/fs/cgroup/blkio/user.slice/${SLICE}"
+        MEM_CUR=$(cat "${MEM_DIR}/memory.usage_in_bytes" 2>/dev/null || echo 0)
+        MEM_PEAK=$(cat "${MEM_DIR}/memory.max_usage_in_bytes" 2>/dev/null || echo 0)
+        OOM_KILLS=$(awk '/oom_kill/ {print $2}' "${MEM_DIR}/memory.oom_control" 2>/dev/null)
+        TASKS_CUR=$(cat "${PIDS_DIR}/pids.current" 2>/dev/null || echo 0)
+        NR_THROTTLED=$(awk '/^nr_throttled / {print $2}' "${CPU_DIR}/cpu.stat" 2>/dev/null || echo 0)
+        THROTTLED_TIME=$(awk '/^throttled_time / {print $2}' "${CPU_DIR}/cpu.stat" 2>/dev/null || echo 0)
+        THROTTLED_SEC=$(awk -v ns="$THROTTLED_TIME" 'BEGIN { printf "%.2fs", ns / 1000000000 }')
+        IO_READ=$(awk '/Read / {sum+=$3} END {printf "%.1f MB", sum/1024/1024}' "${BLK_DIR}/blkio.throttle.io_service_bytes" 2>/dev/null || echo "0.0 MB")
+        IO_WRITE=$(awk '/Write / {sum+=$3} END {printf "%.1f MB", sum/1024/1024}' "${BLK_DIR}/blkio.throttle.io_service_bytes" 2>/dev/null || echo "0.0 MB")
+        PROCS_FILE="${PIDS_DIR}/cgroup.procs"
+    fi
+
+    MEM_MAX=$(systemctl show "$SLICE" -p "$MEM_PROP" --value)
+    TASKS_MAX=$(systemctl show "$SLICE" -p TasksMax --value)
+
+    echo "=========================================================="
+    echo " RESOURCE BREAKDOWN: $TARGET_USER (UID: $TARGET_UID | $SLICE)"
+    echo "=========================================================="
+    printf "  RAM Usage (Current / Peak / Cap):  %dM / %dM / %dM\n" "$((MEM_CUR/1024/1024))" "$((MEM_PEAK/1024/1024))" "$((MEM_MAX/1024/1024))"
+    printf "  Tasks/Procs (Current / Cap):       %s / %s\n" "$TASKS_CUR" "$TASKS_MAX"
+    printf "  OOM Kills (RAM Limit Hits):        %s\n" "${OOM_KILLS:-0}"
+    printf "  CPU Throttle Events / Time:        %s events (%s total paused)\n" "${NR_THROTTLED:-0}" "$THROTTLED_SEC"
+    printf "  Disk I/O Total (Read / Write):     %s / %s\n" "$IO_READ" "$IO_WRITE"
+    echo "----------------------------------------------------------"
+    echo " ACTIVE PROCESSES IN SLICE:"
+    SLICE_PIDS=$(tr '\n' ',' < "$PROCS_FILE" 2>/dev/null | sed 's/,$//')
+    if [[ -n "$SLICE_PIDS" ]]; then
+        ps -p "$SLICE_PIDS" -o user,pid,pcpu,pmem,etime,args 2>/dev/null
+    else
+        echo "  (No active processes)"
+    fi
+    echo "----------------------------------------------------------"
+    echo " RECENT OOM / SLICE LOGS:"
+    journalctl -u "$SLICE" -k --since "24 hours ago" --no-pager 2>/dev/null | grep -iE "oom|killed|${TARGET_USER}" | tail -n 10 || true
+    echo "=========================================================="
+    exit 0
+fi
+
+printf "%-18s %-8s %-14s %-12s %-8s %-14s\n" "USERNAME" "UID" "RAM (CUR/MAX)" "TASKS (C/M)" "CPU CAP" "FAULTS(OOM/THR)"
+printf "%-18s %-8s %-14s %-12s %-8s %-14s\n" "------------------" "--------" "--------------" "------------" "--------" "--------------"
+
+get_users() {
+    if [[ "$PANEL" == "directadmin" && -d /usr/local/directadmin/data/users ]]; then
+        ls -1 /usr/local/directadmin/data/users
+    elif [[ "$PANEL" == "cpanel" && -d /var/cpanel/users ]]; then
+        ls -1 /var/cpanel/users
+    else
+        awk -F: '$3 >= 1000 && $3 < 60000 && $1 != "nobody" {print $1}' /etc/passwd
+    fi
+}
+
+for U in $(get_users); do
+    id "$U" &>/dev/null || continue
+    TARGET_UID=$(id -u "$U")
+    SLICE="user-${TARGET_UID}.slice"
+
+    if [[ "$CGROUP_VER" == "v2" ]]; then
+        SLICE_DIR="/sys/fs/cgroup/user.slice/${SLICE}"
+        MEM_CUR=$(cat "${SLICE_DIR}/memory.current" 2>/dev/null || echo 0)
+        TASKS_CUR=$(cat "${SLICE_DIR}/pids.current" 2>/dev/null || echo 0)
+        OOM_KILLS=$(awk '/^oom_kill / {print $2}' "${SLICE_DIR}/memory.events" 2>/dev/null || echo 0)
+        NR_THROTTLED=$(awk '/^nr_throttled / {print $2}' "${SLICE_DIR}/cpu.stat" 2>/dev/null || echo 0)
+    else
+        MEM_CUR=$(cat "/sys/fs/cgroup/memory/user.slice/${SLICE}/memory.usage_in_bytes" 2>/dev/null || echo 0)
+        TASKS_CUR=$(cat "/sys/fs/cgroup/pids/user.slice/${SLICE}/pids.current" 2>/dev/null || echo 0)
+        OOM_KILLS=$(awk '/oom_kill/ {print $2}' "/sys/fs/cgroup/memory/user.slice/${SLICE}/memory.oom_control" 2>/dev/null)
+        NR_THROTTLED=$(awk '/^nr_throttled / {print $2}' "/sys/fs/cgroup/cpu/user.slice/${SLICE}/cpu.stat" 2>/dev/null)
+    fi
+
+    MEM_MAX=$(systemctl show "$SLICE" -p "$MEM_PROP" --value)
+    TASKS_MAX=$(systemctl show "$SLICE" -p TasksMax --value)
+    CPU_USEC=$(systemctl show "$SLICE" -p CPUQuotaPerSecUSec --value)
+
+    MEM_CUR_MB="$((MEM_CUR / 1024 / 1024))M"
+    [[ "$MEM_MAX" =~ ^[0-9]+$ && "$MEM_MAX" -lt 1000000000000000 ]] && MEM_MAX_MB="$((MEM_MAX / 1024 / 1024))M" || MEM_MAX_MB="unlim"
+
+    if [[ "$CPU_USEC" == "infinity" || -z "$CPU_USEC" ]]; then
+        CPU_PCT="unlim"
+    else
+        CPU_PCT=$(awk -v val="$CPU_USEC" 'BEGIN {
+            gsub(/s$/, "", val);
+            if (val ~ /ms$/) { gsub(/ms$/, "", val); printf "%.0f%%", (val / 1000) * 100 }
+            else { printf "%.0f%%", val * 100 }
+        }')
+    fi
+
+    printf "%-18s %-8s %-14s %-12s %-8s %-14s\n" \
+        "$U" \
+        "$TARGET_UID" \
+        "${MEM_CUR_MB}/${MEM_MAX_MB}" \
+        "${TASKS_CUR}/${TASKS_MAX}" \
+        "$CPU_PCT" \
+        "${OOM_KILLS:-0}/${NR_THROTTLED:-0}"
+done
