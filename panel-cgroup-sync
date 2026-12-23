@@ -2,7 +2,13 @@
 
 [[ -f /etc/user-limit.conf ]] && source /etc/user-limit.conf
 
-ps -eo uid,pid,comm --no-headers | awk '$1 >= 1000 && $1 < 60000 && $3 ~ /php-fpm|lsphp/ {print $1, $2}' | while read -r P_UID P_PID; do
+UID_MIN=$(awk '/^UID_MIN/ {print $2}' /etc/login.defs 2>/dev/null)
+UID_MAX=$(awk '/^UID_MAX/ {print $2}' /etc/login.defs 2>/dev/null)
+UID_MIN=${UID_MIN:-500}
+UID_MAX=${UID_MAX:-65533}
+
+ps -eo uid,pid,comm --no-headers | awk -v min="$UID_MIN" -v max="$UID_MAX" \
+    '$1 >= min && $1 <= max && $3 ~ /php-fpm|lsphp/ {print $1, $2}' | while read -r P_UID P_PID; do
     SLICE_DIR="user-${P_UID}.slice"
     if [[ "$CGROUP_VER" == "v2" ]]; then
         TARGET="/sys/fs/cgroup/user.slice/${SLICE_DIR}/cgroup.procs"

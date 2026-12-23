@@ -4,10 +4,12 @@ set -e
 [[ -f /etc/user-limit.conf ]] && source /etc/user-limit.conf
 
 if [[ "$1" == "-h" || "$1" == "--help" || -z "$1" ]]; then
-    echo "Usage: user-limit <username> [CPUQuota] [MemoryLimit] [TasksMax] [IOBandwidth]"
-    echo "Example: user-limit coosacloud 150% 1G 50 25M"
+    echo "Usage: sudo user-limit <username> [CPUQuota] [MemoryLimit] [TasksMax] [IOBandwidth]"
+    echo "Example: sudo user-limit coosacloud 150% 1G 50 25M"
     exit 0
 fi
+
+[[ $EUID -ne 0 ]] && echo "Error: Run as root (sudo user-limit ...)" && exit 1
 
 TARGET_USER="$1"
 CPU_QUOTA="${2:-100%}"
@@ -19,21 +21,37 @@ id "$TARGET_USER" &>/dev/null || { echo "Error: User '$TARGET_USER' does not exi
 
 TARGET_UID=$(id -u "$TARGET_USER")
 SLICE="user-${TARGET_UID}.slice"
-BASE_DEV=$(findmnt -no SOURCE / | sed -E 's/p?[0-9]+$//')
+
+ROOT_SRC=$(findmnt -no SOURCE /)
+PKNAME=$(lsblk -no PKNAME "$ROOT_SRC" 2>/dev/null | head -n 1)
+if [[ -n "$PKNAME" && -b "/dev/${PKNAME}" ]]; then
+    BASE_DEV="/dev/${PKNAME}"
+elif [[ -b "$ROOT_SRC" ]]; then
+    BASE_DEV="$ROOT_SRC"
+else
+    BASE_DEV=""
+fi
 
 [[ "$CGROUP_VER" == "v2" ]] && MEM_PROP="MemoryMax" || MEM_PROP="MemoryLimit"
 
 echo "Applying limits to $TARGET_USER (UID: $TARGET_UID | Slice: $SLICE | Cgroups: ${CGROUP_VER:-v1})"
+
+systemctl start "$SLICE" 2>/dev/null || true
 
 systemctl set-property "$SLICE" \
     CPUQuota="$CPU_QUOTA" \
     "${MEM_PROP}=${MEM_LIMIT}" \
     TasksMax="$TASKS_MAX"
 
-if [[ -b "$BASE_DEV" ]]; then
-    systemctl set-property "$SLICE" \
+IO_STATUS="skipped (no block device found)"
+if [[ -n "$BASE_DEV" && -b "$BASE_DEV" ]]; then
+    if systemctl set-property "$SLICE" \
         IOReadBandwidthMax="${BASE_DEV} ${IO_LIMIT}" \
-        IOWriteBandwidthMax="${BASE_DEV} ${IO_LIMIT}" 2>/dev/null || true
+        IOWriteBandwidthMax="${BASE_DEV} ${IO_LIMIT}" 2>/dev/null; then
+        IO_STATUS="${IO_LIMIT}/s on ${BASE_DEV}"
+    else
+        IO_STATUS="unsupported by kernel/cgroup controller on ${BASE_DEV}"
+    fi
 fi
 
-echo "Done! $TARGET_USER capped at CPU: $CPU_QUOTA, RAM: $MEM_LIMIT, Procs: $TASKS_MAX, IO: ${IO_LIMIT}/s on ${BASE_DEV}"
+echo "Done! $TARGET_USER capped at CPU: $CPU_QUOTA, RAM: $MEM_LIMIT, Procs: $TASKS_MAX, IO: ${IO_STATUS}"

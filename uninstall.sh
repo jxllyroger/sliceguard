@@ -31,8 +31,12 @@ echo "Removed user-limit binaries, timer, and config."
 
 # 3. Optional: Clear persistent systemd slice resource caps
 if [[ "$RESET_LIMITS" == true ]]; then
+    for SLICE_DIR in /etc/systemd/system.control/user-*.slice.d; do
+        [[ -d "$SLICE_DIR" ]] || continue
+        SLICE_NAME=$(basename "$SLICE_DIR" .d)
+        systemctl revert "$SLICE_NAME" 2>/dev/null || true
+    done
     rm -rf /etc/systemd/system.control/user-*.slice.d
     systemctl daemon-reload
-    echo "Cleared all persistent user-<UID>.slice resource limits."
+    echo "Cleared all persistent and active user-<UID>.slice resource limits."
 fi
-

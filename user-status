@@ -13,10 +13,24 @@ fi
 
 if [[ "$1" == "--live" || "$1" == "-l" ]]; then
     shift
-    exec watch -n 2 "$0" "$@"
+    while true; do
+        OUTPUT=$("$0" "$@")
+        clear
+        printf "%s\n" "$OUTPUT"
+        sleep 2
+    done
 fi
 
 [[ "$CGROUP_VER" == "v2" ]] && MEM_PROP="MemoryMax" || MEM_PROP="MemoryLimit"
+
+format_mem_cap() {
+    local val="$1"
+    if [[ "$val" =~ ^[0-9]+$ && "$val" -lt 1000000000000000 ]]; then
+        echo "$((val / 1024 / 1024))M"
+    else
+        echo "unlim"
+    fi
+}
 
 if [[ "$1" == "-u" || "$1" == "--user" ]]; then
     TARGET_USER="$2"
@@ -57,11 +71,12 @@ if [[ "$1" == "-u" || "$1" == "--user" ]]; then
 
     MEM_MAX=$(systemctl show "$SLICE" -p "$MEM_PROP" --value)
     TASKS_MAX=$(systemctl show "$SLICE" -p TasksMax --value)
+    MEM_MAX_FMT=$(format_mem_cap "$MEM_MAX")
 
     echo "=========================================================="
     echo " RESOURCE BREAKDOWN: $TARGET_USER (UID: $TARGET_UID | $SLICE)"
     echo "=========================================================="
-    printf "  RAM Usage (Current / Peak / Cap):  %dM / %dM / %dM\n" "$((MEM_CUR/1024/1024))" "$((MEM_PEAK/1024/1024))" "$((MEM_MAX/1024/1024))"
+    printf "  RAM Usage (Current / Peak / Cap):  %dM / %dM / %s\n" "$((MEM_CUR/1024/1024))" "$((MEM_PEAK/1024/1024))" "$MEM_MAX_FMT"
     printf "  Tasks/Procs (Current / Cap):       %s / %s\n" "$TASKS_CUR" "$TASKS_MAX"
     printf "  OOM Kills (RAM Limit Hits):        %s\n" "${OOM_KILLS:-0}"
     printf "  CPU Throttle Events / Time:        %s events (%s total paused)\n" "${NR_THROTTLED:-0}" "$THROTTLED_SEC"
@@ -90,11 +105,16 @@ get_users() {
     elif [[ "$PANEL" == "cpanel" && -d /var/cpanel/users ]]; then
         ls -1 /var/cpanel/users
     else
-        awk -F: '$3 >= 1000 && $3 < 60000 && $1 != "nobody" {print $1}' /etc/passwd
+        local uid_min uid_max
+        uid_min=$(awk '/^UID_MIN/ {print $2}' /etc/login.defs 2>/dev/null)
+        uid_max=$(awk '/^UID_MAX/ {print $2}' /etc/login.defs 2>/dev/null)
+        awk -F: -v min="${uid_min:-1000}" -v max="${uid_max:-60000}" \
+            '$3 >= min && $3 <= max && $1 != "nobody" {print $1}' /etc/passwd
     fi
 }
 
-for U in $(get_users); do
+while IFS= read -r U; do
+    [[ -z "$U" ]] && continue
     id "$U" &>/dev/null || continue
     TARGET_UID=$(id -u "$U")
     SLICE="user-${TARGET_UID}.slice"
@@ -117,7 +137,7 @@ for U in $(get_users); do
     CPU_USEC=$(systemctl show "$SLICE" -p CPUQuotaPerSecUSec --value)
 
     MEM_CUR_MB="$((MEM_CUR / 1024 / 1024))M"
-    [[ "$MEM_MAX" =~ ^[0-9]+$ && "$MEM_MAX" -lt 1000000000000000 ]] && MEM_MAX_MB="$((MEM_MAX / 1024 / 1024))M" || MEM_MAX_MB="unlim"
+    MEM_MAX_MB=$(format_mem_cap "$MEM_MAX")
 
     if [[ "$CPU_USEC" == "infinity" || -z "$CPU_USEC" ]]; then
         CPU_PCT="unlim"
@@ -136,4 +156,4 @@ for U in $(get_users); do
         "${TASKS_CUR}/${TASKS_MAX}" \
         "$CPU_PCT" \
         "${OOM_KILLS:-0}/${NR_THROTTLED:-0}"
-done
+done < <(get_users)
