@@ -59,7 +59,7 @@ if [[ "$1" == "-u" || "$1" == "--user" ]]; then
         BLK_DIR="/sys/fs/cgroup/blkio/user.slice/${SLICE}"
         MEM_CUR=$(cat "${MEM_DIR}/memory.usage_in_bytes" 2>/dev/null || echo 0)
         MEM_PEAK=$(cat "${MEM_DIR}/memory.max_usage_in_bytes" 2>/dev/null || echo 0)
-        OOM_KILLS=$(awk '/oom_kill/ {print $2}' "${MEM_DIR}/memory.oom_control" 2>/dev/null)
+        OOM_KILLS=$(awk '/^oom_kill / {print $2}' "${MEM_DIR}/memory.oom_control" 2>/dev/null)
         TASKS_CUR=$(cat "${PIDS_DIR}/pids.current" 2>/dev/null || echo 0)
         NR_THROTTLED=$(awk '/^nr_throttled / {print $2}' "${CPU_DIR}/cpu.stat" 2>/dev/null || echo 0)
         THROTTLED_TIME=$(awk '/^throttled_time / {print $2}' "${CPU_DIR}/cpu.stat" 2>/dev/null || echo 0)
@@ -83,7 +83,7 @@ if [[ "$1" == "-u" || "$1" == "--user" ]]; then
     printf "  Disk I/O Total (Read / Write):     %s / %s\n" "$IO_READ" "$IO_WRITE"
     echo "----------------------------------------------------------"
     echo " ACTIVE PROCESSES IN SLICE:"
-    SLICE_PIDS=$(tr '\n' ',' < "$PROCS_FILE" 2>/dev/null | sed 's/,$//')
+    SLICE_PIDS=$(find "${PROCS_FILE%/*}" -name cgroup.procs -exec cat {} + 2>/dev/null | paste -sd, -)
     if [[ -n "$SLICE_PIDS" ]]; then
         ps -p "$SLICE_PIDS" -o user,pid,pcpu,pmem,etime,args 2>/dev/null
     else
@@ -91,7 +91,7 @@ if [[ "$1" == "-u" || "$1" == "--user" ]]; then
     fi
     echo "----------------------------------------------------------"
     echo " RECENT OOM / SLICE LOGS:"
-    journalctl -u "$SLICE" -k --since "24 hours ago" --no-pager 2>/dev/null | grep -iE "oom|killed|${TARGET_USER}" | tail -n 10 || true
+    journalctl -k --since "24 hours ago" --no-pager 2>/dev/null | grep -F "/${SLICE}" | tail -n 10 || true
     echo "=========================================================="
     exit 0
 fi
@@ -128,7 +128,7 @@ while IFS= read -r U; do
     else
         MEM_CUR=$(cat "/sys/fs/cgroup/memory/user.slice/${SLICE}/memory.usage_in_bytes" 2>/dev/null || echo 0)
         TASKS_CUR=$(cat "/sys/fs/cgroup/pids/user.slice/${SLICE}/pids.current" 2>/dev/null || echo 0)
-        OOM_KILLS=$(awk '/oom_kill/ {print $2}' "/sys/fs/cgroup/memory/user.slice/${SLICE}/memory.oom_control" 2>/dev/null)
+        OOM_KILLS=$(awk '/^oom_kill / {print $2}' "/sys/fs/cgroup/memory/user.slice/${SLICE}/memory.oom_control" 2>/dev/null)
         NR_THROTTLED=$(awk '/^nr_throttled / {print $2}' "/sys/fs/cgroup/cpu/user.slice/${SLICE}/cpu.stat" 2>/dev/null)
     fi
 
@@ -142,10 +142,16 @@ while IFS= read -r U; do
     if [[ "$CPU_USEC" == "infinity" || -z "$CPU_USEC" ]]; then
         CPU_PCT="unlim"
     else
+        # systemd prints timespans such as "500ms", "1.5s" or "1min 30s"
         CPU_PCT=$(awk -v val="$CPU_USEC" 'BEGIN {
-            gsub(/s$/, "", val);
-            if (val ~ /ms$/) { gsub(/ms$/, "", val); printf "%.0f%%", (val / 1000) * 100 }
-            else { printf "%.0f%%", val * 100 }
+            n = split(val, part, " ")
+            for (i = 1; i <= n; i++) {
+                x = part[i] + 0
+                if (part[i] ~ /ms$/) x /= 1000
+                else if (part[i] ~ /min$/) x *= 60
+                sum += x
+            }
+            printf "%.0f%%", sum * 100
         }')
     fi
 

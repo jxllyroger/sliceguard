@@ -4,7 +4,7 @@ set -e
 if [[ "$1" == "-h" || "$1" == "--help" ]]; then
     echo "Usage: sudo ./uninstall.sh [--reset-limits]"
     echo "Removes user-limit, user-status, panel-cgroup-sync, and /etc/user-limit.conf."
-    echo "Pass --reset-limits to also clear all custom systemd slice resource caps."
+    echo "Pass --reset-limits to also clear the slice caps set by user-limit."
     exit 0
 fi
 
@@ -31,12 +31,16 @@ echo "Removed user-limit binaries, timer, and config."
 
 # 3. Optional: Clear persistent systemd slice resource caps
 if [[ "$RESET_LIMITS" == true ]]; then
-    for SLICE_DIR in /etc/systemd/system.control/user-*.slice.d; do
-        [[ -d "$SLICE_DIR" ]] || continue
-        SLICE_NAME=$(basename "$SLICE_DIR" .d)
-        systemctl revert "$SLICE_NAME" 2>/dev/null || true
-    done
-    rm -rf /etc/systemd/system.control/user-*.slice.d
+    STATE=/var/lib/sliceguard/slices
+    if [[ -f "$STATE" ]]; then
+        while IFS= read -r SLICE_NAME; do
+            [[ "$SLICE_NAME" =~ ^user-[0-9]+\.slice$ ]] || continue
+            systemctl revert "$SLICE_NAME" 2>/dev/null || true
+        done < "$STATE"
+        rm -f "$STATE"
+    else
+        echo "No record of managed slices; nothing reset."
+    fi
     systemctl daemon-reload
-    echo "Cleared all persistent and active user-<UID>.slice resource limits."
+    echo "Finished resetting SliceGuard slice limits."
 fi

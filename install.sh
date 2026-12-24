@@ -24,11 +24,20 @@ else
     PANEL="standalone"
 fi
 
+# Check requirements before changing anything
+[[ -d /run/systemd/system ]] || { echo "Error: systemd is not running." >&2; exit 1; }
+FILES=(user-limit user-status)
+[[ "$PANEL" != "standalone" ]] && FILES+=(panel-cgroup-sync)
+for F in "${FILES[@]}"; do
+    [[ -f "${SCRIPT_DIR}/${F}" ]] || { echo "Error: missing ${SCRIPT_DIR}/${F}" >&2; exit 1; }
+done
+
 # 3. Write config
 cat << EOF > /etc/user-limit.conf
 CGROUP_VER="$CGROUP_VER"
 PANEL="$PANEL"
 EOF
+chmod 644 /etc/user-limit.conf
 
 # 4. Install CLI tools
 install -m 0755 "${SCRIPT_DIR}/user-limit" /usr/local/bin/user-limit

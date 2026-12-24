@@ -9,14 +9,15 @@ UID_MAX=${UID_MAX:-65533}
 
 ps -eo uid,pid,comm --no-headers | awk -v min="$UID_MIN" -v max="$UID_MAX" \
     '$1 >= min && $1 <= max && $3 ~ /php-fpm|lsphp/ {print $1, $2}' | while read -r P_UID P_PID; do
-    SLICE_DIR="user-${P_UID}.slice"
-    if [[ "$CGROUP_VER" == "v2" ]]; then
-        TARGET="/sys/fs/cgroup/user.slice/${SLICE_DIR}/cgroup.procs"
-        [[ -f "$TARGET" ]] && echo "$P_PID" > "$TARGET" 2>/dev/null || true
-    else
-        for CTRL in cpu memory pids blkio; do
-            TARGET="/sys/fs/cgroup/${CTRL}/user.slice/${SLICE_DIR}/cgroup.procs"
-            [[ -f "$TARGET" ]] && echo "$P_PID" > "$TARGET" 2>/dev/null || true
-        done
-    fi
+    # Skip workers that are already inside their user slice
+    grep -q "/user-${P_UID}.slice/" "/proc/${P_PID}/cgroup" 2>/dev/null && continue
+
+    # Ask systemd to create a scope in the slice (this also loads the slice if needed)
+    busctl call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+        org.freedesktop.systemd1.Manager StartTransientUnit 'ssa(sv)a(sa(sv))' \
+        "sliceguard-${P_UID}-${P_PID}.scope" fail \
+        2 PIDs au 1 "$P_PID" Slice s "user-${P_UID}.slice" 0 >/dev/null
 done
+
+# A worker can exit mid-sweep; don't mark the whole run as failed
+exit 0

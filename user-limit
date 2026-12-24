@@ -20,9 +20,15 @@ IO_LIMIT="${5:-25M}"
 id "$TARGET_USER" &>/dev/null || { echo "Error: User '$TARGET_USER' does not exist."; exit 1; }
 
 TARGET_UID=$(id -u "$TARGET_USER")
+
+UID_MIN=$(awk '/^UID_MIN/ {print $2}' /etc/login.defs 2>/dev/null)
+if (( TARGET_UID < ${UID_MIN:-1000} )); then
+    echo "Error: '$TARGET_USER' is a system account (UID $TARGET_UID). Refusing to cap it."
+    exit 1
+fi
 SLICE="user-${TARGET_UID}.slice"
 
-ROOT_SRC=$(findmnt -no SOURCE /)
+ROOT_SRC=$(findmnt -nvo SOURCE /)
 PKNAME=$(lsblk -no PKNAME "$ROOT_SRC" 2>/dev/null | head -n 1)
 if [[ -n "$PKNAME" && -b "/dev/${PKNAME}" ]]; then
     BASE_DEV="/dev/${PKNAME}"
@@ -42,6 +48,10 @@ systemctl set-property "$SLICE" \
     CPUQuota="$CPU_QUOTA" \
     "${MEM_PROP}=${MEM_LIMIT}" \
     TasksMax="$TASKS_MAX"
+
+# Remember which slices we manage, for uninstall.sh --reset-limits
+mkdir -p /var/lib/sliceguard
+grep -qxF "$SLICE" /var/lib/sliceguard/slices 2>/dev/null || echo "$SLICE" >> /var/lib/sliceguard/slices
 
 IO_STATUS="skipped (no block device found)"
 if [[ -n "$BASE_DEV" && -b "$BASE_DEV" ]]; then
